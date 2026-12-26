@@ -130,7 +130,7 @@ jobs:
 
           object GrammarFixer {
               suspend fun fix(text: String, task: String = "Correct the grammar and spelling. Keep the language."): String? {
-                  val model = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel("gemini-3.8-flash")
+                  val model = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel("gemini-3.5-flash-lite")
                   val prompt = task + " Keep the meaning of the text below. " +
                       "Reply with the new text only.\n\n" + text
                   return model.generateContent(prompt).text?.trim()
