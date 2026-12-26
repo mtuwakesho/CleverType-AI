@@ -18,7 +18,7 @@ jobs:
 
           android {
               namespace = "com.brighton.clevertype"
-              compileSdk = 35
+              compileSdk = 36
               defaultConfig {
                   applicationId = "com.brighton.clevertype"
                   minSdk = 26
@@ -30,13 +30,22 @@ jobs:
                   sourceCompatibility = JavaVersion.VERSION_17
                   targetCompatibility = JavaVersion.VERSION_17
               }
-              kotlinOptions { jvmTarget = "17" }
+          }
+
+          kotlin { jvmToolchain(17) }
+
+          dependencies {
+              implementation(platform("com.google.firebase:firebase-bom:35.2.0"))
+              implementation("com.google.firebase:firebase-ai")
+              implementation("com.google.firebase:firebase-appcheck-debug")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
           }
           END_OF_FILE
           mkdir -p 'app/src/main'
           cat > 'app/src/main/AndroidManifest.xml' <<'END_OF_FILE'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <application android:label="CleverType AI" android:icon="@android:drawable/sym_def_app_icon"
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application android:name=".ai.CleverApp" android:label="CleverType AI" android:icon="@android:drawable/sym_def_app_icon"
                   android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
                   <activity android:name=".ui.MainActivity" android:exported="true">
                       <intent-filter>
@@ -52,6 +61,50 @@ jobs:
               </application>
           </manifest>
           END_OF_FILE
+          mkdir -p 'app/src/main/java/com/brighton/clevertype/ai'
+          cat > 'app/src/main/java/com/brighton/clevertype/ai/CleverApp.kt' <<'END_OF_FILE'
+          package com.brighton.clevertype.ai
+
+          import android.app.Application
+          import com.google.firebase.FirebaseApp
+          import com.google.firebase.appcheck.FirebaseAppCheck
+          import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
+          import java.util.UUID
+
+          class CleverApp : Application() {
+              var debugToken = ""
+
+              override fun onCreate() {
+                  super.onCreate()
+                  if (FirebaseApp.getApps(this).isEmpty()) return
+                  // Test builds only: create the App Check debug token so the app can show it
+                  val prefs = getSharedPreferences(
+                      "com.google.firebase.appcheck.debug.store." + FirebaseApp.getInstance().persistenceKey, MODE_PRIVATE)
+                  val key = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
+                  debugToken = prefs.getString(key, null) ?: UUID.randomUUID().toString().also {
+                      prefs.edit().putString(key, it).commit()
+                  }
+                  FirebaseAppCheck.getInstance().installAppCheckProviderFactory(DebugAppCheckProviderFactory.getInstance())
+              }
+          }
+          END_OF_FILE
+          mkdir -p 'app/src/main/java/com/brighton/clevertype/ai'
+          cat > 'app/src/main/java/com/brighton/clevertype/ai/GrammarFixer.kt' <<'END_OF_FILE'
+          package com.brighton.clevertype.ai
+
+          import com.google.firebase.Firebase
+          import com.google.firebase.ai.ai
+          import com.google.firebase.ai.type.GenerativeBackend
+
+          object GrammarFixer {
+              suspend fun fix(text: String): String? {
+                  val model = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel("gemini-3.8-flash")
+                  val prompt = "Correct the grammar and spelling of the text below. Keep its meaning and language. " +
+                      "Reply with the corrected text only.\n\n" + text
+                  return model.generateContent(prompt).text?.trim()
+              }
+          }
+          END_OF_FILE
           mkdir -p 'app/src/main/java/com/brighton/clevertype/keyboard'
           cat > 'app/src/main/java/com/brighton/clevertype/keyboard/CleverKeyboardService.kt' <<'END_OF_FILE'
           package com.brighton.clevertype.keyboard
@@ -66,12 +119,19 @@ jobs:
           import android.view.inputmethod.EditorInfo
           import android.widget.LinearLayout
           import android.widget.TextView
+          import com.brighton.clevertype.ai.GrammarFixer
+          import kotlinx.coroutines.*
 
           class CleverKeyboardService : InputMethodService() {
               private lateinit var root: LinearLayout
               private var page = "abc"
               private var shift = 0 // 0 off, 1 one letter, 2 caps lock
               private val handler = Handler(Looper.getMainLooper())
+
+              private val scope = MainScope()
+              private var job: Job? = null
+              private var secret = false
+              private var status = "✨ Fix grammar"
 
               private val pages = mapOf(
                   "abc" to listOf("q w e r t y u i o p", "a s d f g h j k l", "⇧ z x c v b n m ⌫", "?123 ☺ , SPACE . ↵"),
@@ -95,6 +155,12 @@ jobs:
                   val type = info.inputType and InputType.TYPE_MASK_CLASS
                   page = if (type == InputType.TYPE_CLASS_NUMBER || type == InputType.TYPE_CLASS_PHONE) "?123" else "abc"
                   shift = 0
+                  val variation = info.inputType and InputType.TYPE_MASK_VARIATION
+                  secret = if (type == InputType.TYPE_CLASS_NUMBER) variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                      else type == InputType.TYPE_CLASS_TEXT && variation in listOf(InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                          InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD, InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)
+                  job?.cancel()
+                  status = "✨ Fix grammar"
                   render()
               }
 
@@ -109,6 +175,13 @@ jobs:
 
               private fun render() {
                   root.removeAllViews()
+                  if (!secret) root.addView(TextView(this).apply {
+                      text = status
+                      textSize = 15f
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.parseColor("#B9A8FF"))
+                      setOnClickListener { fixGrammar() }
+                  }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40)))
                   for (line in pages.getValue(page)) {
                       val row = LinearLayout(this)
                       for (k in line.split(" ")) row.addView(key(k), LinearLayout.LayoutParams(0, dp(50),
@@ -175,6 +248,41 @@ jobs:
                   }
               }
 
+              private fun show(message: String) { status = message; render() }
+
+              private fun fixGrammar() {
+                  if (secret || job?.isActive == true) return
+                  val input = currentInputConnection ?: return
+                  val selected = input.getSelectedText(0)?.toString().orEmpty()
+                  val text = selected.ifEmpty { input.getTextBeforeCursor(1000, 0)?.toString().orEmpty() }
+                  if (text.isBlank()) return show("Type something first, then tap here")
+                  show("Checking…")
+                  job = scope.launch {
+                      try {
+                          val result = GrammarFixer.fix(text)
+                          val now = if (selected.isEmpty()) input.getTextBeforeCursor(text.length, 0) else input.getSelectedText(0)
+                          if (result.isNullOrEmpty()) show("No answer. Tap to try again")
+                          else if (now?.toString() != text) show("Text changed. Tap to try again")
+                          else {
+                              input.beginBatchEdit()
+                              if (selected.isEmpty()) input.deleteSurroundingText(text.length, 0)
+                              input.commitText(result, 1)
+                              input.endBatchEdit()
+                              show("✨ Fix grammar")
+                          }
+                      } catch (e: CancellationException) {
+                          throw e
+                      } catch (e: Exception) {
+                          show("AI error: " + e.message.orEmpty().take(60))
+                      }
+                  }
+              }
+
+              override fun onDestroy() {
+                  scope.cancel()
+                  super.onDestroy()
+              }
+
               private fun enter() {
                   val options = currentInputEditorInfo?.imeOptions ?: 0
                   val action = options and EditorInfo.IME_MASK_ACTION
@@ -196,6 +304,9 @@ jobs:
           import android.provider.Settings
           import android.view.inputmethod.InputMethodManager
           import android.widget.*
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import com.brighton.clevertype.ai.CleverApp
 
           class MainActivity : Activity() {
               override fun onCreate(savedInstanceState: Bundle?) {
@@ -217,11 +328,17 @@ jobs:
                   button("2. Choose CleverType") {
                       (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).showInputMethodPicker()
                   }
+                  val token = (application as CleverApp).debugToken
+                  if (token.isEmpty()) label("AI is not set up: google-services.json is missing.", 14f)
+                  else button("3. Copy App Check debug token") {
+                      (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
+                          .setPrimaryClip(ClipData.newPlainText("token", token))
+                  }
                   layout.addView(EditText(this).apply {
                       hint = "Test your keyboard here"
                       setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
                   })
-                  label("Privacy: this keyboard does not save or send what you type. AI is not connected yet.", 14f)
+                  label("Privacy: text goes to Google AI only when you tap Fix grammar.", 14f)
                   setContentView(ScrollView(this).apply {
                       setBackgroundColor(Color.parseColor("#0D0F1A")); addView(layout)
                   })
@@ -238,14 +355,15 @@ jobs:
           mkdir -p '.'
           cat > 'build.gradle.kts' <<'END_OF_FILE'
           plugins {
-              id("com.android.application") version "8.7.3" apply false
-              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
-              id("com.google.gms.google-services") version "4.4.2" apply false
+              id("com.android.application") version "8.13.0" apply false
+              id("org.jetbrains.kotlin.android") version "2.3.0" apply false
+              id("com.google.gms.google-services") version "4.5.0" apply false
           }
           END_OF_FILE
           mkdir -p '.'
           cat > 'gradle.properties' <<'END_OF_FILE'
           org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
           END_OF_FILE
           mkdir -p '.'
           cat > 'settings.gradle.kts' <<'END_OF_FILE'
@@ -261,7 +379,7 @@ jobs:
           java-version: "17"
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.9"
+          gradle-version: "8.14.3"
       - run: gradle assembleDebug
       - uses: actions/upload-artifact@v4
         with:
