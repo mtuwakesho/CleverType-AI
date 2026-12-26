@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "174293762503",
+    "project_id": "clevertype-ai",
+    "storage_bucket": "clevertype-ai.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:174293762503:android:e596ec38178e26de7199e2",
+        "android_client_info": {
+          "package_name": "com.brighton.clevertype"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyB93psPV51NMxMIKO_BAUkwgeyw3jJRxng"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
