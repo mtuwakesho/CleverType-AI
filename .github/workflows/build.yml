@@ -143,6 +143,7 @@ jobs:
 
           import android.graphics.Color
           import android.content.Intent
+          import android.content.ClipboardManager
           import com.brighton.clevertype.ui.MainActivity
           import android.graphics.drawable.GradientDrawable
           import android.inputmethodservice.InputMethodService
@@ -171,7 +172,12 @@ jobs:
               private val themes = listOf(
                   listOf("#0B1026", "#1E2750", "#6D4AFF", "#FFFFFF"),
                   listOf("#062A3A", "#0F4C66", "#0EA5E9", "#FFFFFF"),
-                  listOf("#E9ECF5", "#FFFFFF", "#B7A6FF", "#111322")
+                  listOf("#E9ECF5", "#FFFFFF", "#B7A6FF", "#111322"),
+                  listOf("#000000", "#222222", "#E11D48", "#FFFFFF"),
+                  listOf("#062E1F", "#0F5137", "#10B981", "#FFFFFF"),
+                  listOf("#3B0A2A", "#6B1A4E", "#EC4899", "#FFFFFF"),
+                  listOf("#2B1605", "#5A3210", "#F97316", "#FFFFFF"),
+                  listOf("#FDE7F0", "#FFFFFF", "#F9A8D4", "#3B0A2A")
               )
 
               private val pages = mapOf(
@@ -235,6 +241,7 @@ jobs:
                           tool("💼 Formal", 1.2f) { fixGrammar("Rewrite in a polite professional style.") }
                           tool("🌍 Swahili", 1.2f) { fixGrammar("Translate into Swahili.") }
                       }
+                      if (!secret) tool("📋", 0.6f) { paste() }
                       tool("🎨", 0.6f) {
                           val prefs = getSharedPreferences("ui", MODE_PRIVATE)
                           prefs.edit().putInt("theme", (prefs.getInt("theme", 0) + 1) % themes.size).apply()
@@ -245,9 +252,14 @@ jobs:
                       }
                   }
                   root.addView(bar)
+                  (suggest.parent as? ViewGroup)?.removeView(suggest)
+                  if (!secret) {
+                      root.addView(suggest, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)))
+                      suggestWords()
+                  }
                   for (line in pages.getValue(page)) {
                       val row = LinearLayout(this)
-                      for (k in line.split(" ")) row.addView(key(k), LinearLayout.LayoutParams(0, dp(50),
+                      for (k in line.split(" ")) row.addView(key(k), LinearLayout.LayoutParams(0, dp(58),
                           if (k == "SPACE") 4f else if (k in listOf("⇧", "⌫", "?123", "ABC", "=<", "↵")) 1.5f else 1f
                       ).apply { setMargins(dp(2), dp(3), dp(2), dp(3)) })
                       root.addView(row)
@@ -310,6 +322,56 @@ jobs:
                           if (shift == 1) { shift = 0; render() }
                       }
                   }
+              }
+
+              private val suggest by lazy { LinearLayout(this) }
+
+              // Common English and Swahili words; nothing you type is saved
+              private val words = ("the to and you that is it for of in on my me have are was with this be not but " +
+                  "what when where how why who can will would could should there their they them then than " +
+                  "today tomorrow yesterday morning evening night good great thank thanks please sorry hello " +
+                  "about after again because before between come coming going home school work friend family " +
+                  "time money phone message call send know think want need love like make take give see look " +
+                  "really very much many some more other people student university engineering electrical " +
+                  "question answer help happy waiting travel tonight weekend later already always never " +
+                  "habari jambo mambo sasa asante sana karibu pole kwaheri ndiyo hapana leo kesho jana " +
+                  "asubuhi jioni usiku nzuri poa sawa tafadhali samahani rafiki familia nyumbani shule kazi " +
+                  "pesa simu ujumbe napenda nataka ninaenda nakuja kwa nini lini wapi nani vipi kwamba " +
+                  "lakini pia bado tu hii hiyo yangu yako wetu watu mwalimu mwanafunzi chakula maji").split(" ")
+
+              private fun suggestWords() {
+                  suggest.removeAllViews()
+                  val word = currentInputConnection?.getTextBeforeCursor(30, 0)?.toString().orEmpty()
+                      .takeLastWhile { it.isLetter() }
+                  if (secret || word.isEmpty()) return
+                  val theme = themes[getSharedPreferences("ui", MODE_PRIVATE).getInt("theme", 0)]
+                  val found = words.filter { it.length > word.length && it.startsWith(word.lowercase()) }.take(3)
+                  for (item in found) {
+                      val value = if (word.first().isUpperCase()) item.replaceFirstChar { it.uppercase() } else item
+                      suggest.addView(TextView(this).apply {
+                          text = value
+                          textSize = 18f
+                          gravity = Gravity.CENTER
+                          setTextColor(Color.parseColor(theme[3]))
+                          setOnClickListener {
+                              currentInputConnection?.deleteSurroundingText(word.length, 0)
+                              currentInputConnection?.commitText("$value ", 1)
+                          }
+                      }, LinearLayout.LayoutParams(0, dp(42), 1f))
+                  }
+              }
+
+              override fun onUpdateSelection(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) {
+                  super.onUpdateSelection(a, b, c, d, e, f)
+                  suggestWords()
+              }
+
+              // The clipboard is read only when the user taps Paste
+              private fun paste() {
+                  val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                  val text = clipboard.primaryClip?.getItemAt(0)?.text
+                  if (text.isNullOrEmpty()) show("No copied text to paste")
+                  else currentInputConnection?.commitText(text, 1)
               }
 
               private fun show(message: String) { status = message; render() }
