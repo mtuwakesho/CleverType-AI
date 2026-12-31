@@ -22,10 +22,19 @@ jobs:
               defaultConfig {
                   applicationId = "com.brighton.clevertype"
                   minSdk = 26
-                  targetSdk = 34
-                  versionCode = 1
-                  versionName = "0.1"
+                  targetSdk = 36
+                  versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
+                  versionName = "1.0"
               }
+              signingConfigs {
+                  create("release") {
+                      storeFile = rootProject.file("release.p12")
+                      storePassword = System.getenv("KEY_PASSWORD")
+                      keyPassword = System.getenv("KEY_PASSWORD")
+                      keyAlias = "clevertype"
+                  }
+              }
+              buildTypes { getByName("release") { signingConfig = signingConfigs.getByName("release") } }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
                   targetCompatibility = JavaVersion.VERSION_17
@@ -37,14 +46,40 @@ jobs:
           dependencies {
               implementation(platform("com.google.firebase:firebase-bom:35.2.0"))
               implementation("com.google.firebase:firebase-ai")
-              implementation("com.google.firebase:firebase-appcheck-debug")
+              debugImplementation("com.google.firebase:firebase-appcheck-debug")
+              releaseImplementation("com.google.firebase:firebase-appcheck-playintegrity")
               implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+          }
+          END_OF_FILE
+          mkdir -p 'app/src/debug/java/com/brighton/clevertype/ai'
+          cat > 'app/src/debug/java/com/brighton/clevertype/ai/AppCheckSetup.kt' <<'END_OF_FILE'
+          package com.brighton.clevertype.ai
+
+          import android.app.Application
+          import com.google.firebase.appcheck.FirebaseAppCheck
+          import android.content.Context
+          import com.google.firebase.FirebaseApp
+          import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
+          import java.util.UUID
+
+          fun installAppCheck(app: Application): String {
+              val prefs = app.getSharedPreferences(
+                  "com.google.firebase.appcheck.debug.store." + FirebaseApp.getInstance().persistenceKey, Context.MODE_PRIVATE)
+              val key = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
+              val token = prefs.getString(key, null) ?: UUID.randomUUID().toString().also {
+                  prefs.edit().putString(key, it).commit()
+              }
+              FirebaseAppCheck.getInstance().installAppCheckProviderFactory(DebugAppCheckProviderFactory.getInstance())
+              return token
           }
           END_OF_FILE
           mkdir -p 'app/src/main'
           cat > 'app/src/main/AndroidManifest.xml' <<'END_OF_FILE'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.VIBRATE" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <queries><intent><action android:name="android.speech.RecognitionService" /></intent></queries>
               <application android:name=".ai.CleverApp" android:label="CleverType AI" android:icon="@drawable/logo"
                   android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
                   <activity android:name=".ui.MainActivity" android:exported="true">
@@ -99,9 +134,6 @@ jobs:
 
           import android.app.Application
           import com.google.firebase.FirebaseApp
-          import com.google.firebase.appcheck.FirebaseAppCheck
-          import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
-          import java.util.UUID
 
           class CleverApp : Application() {
               var debugToken = ""
@@ -109,14 +141,7 @@ jobs:
               override fun onCreate() {
                   super.onCreate()
                   if (FirebaseApp.getApps(this).isEmpty()) return
-                  // Test builds only: create the App Check debug token so the app can show it
-                  val prefs = getSharedPreferences(
-                      "com.google.firebase.appcheck.debug.store." + FirebaseApp.getInstance().persistenceKey, MODE_PRIVATE)
-                  val key = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
-                  debugToken = prefs.getString(key, null) ?: UUID.randomUUID().toString().also {
-                      prefs.edit().putString(key, it).commit()
-                  }
-                  FirebaseAppCheck.getInstance().installAppCheckProviderFactory(DebugAppCheckProviderFactory.getInstance())
+                  debugToken = installAppCheck(this)
               }
           }
           END_OF_FILE
@@ -143,6 +168,15 @@ jobs:
 
           import android.graphics.Color
           import android.content.Intent
+          import android.Manifest
+          import android.content.pm.PackageManager
+          import android.os.Bundle
+          import android.os.VibrationEffect
+          import android.os.Vibrator
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import kotlin.concurrent.thread
           import android.content.ClipboardManager
           import com.brighton.clevertype.ui.MainActivity
           import android.graphics.drawable.GradientDrawable
@@ -193,6 +227,11 @@ jobs:
                       setBackgroundColor(Color.parseColor("#0D0F1A"))
                       setPadding(dp(3), dp(6), dp(3), dp(6))
                   }
+                  root.setOnApplyWindowInsetsListener { v, insets ->
+                      if (android.os.Build.VERSION.SDK_INT >= 30) v.setPadding(dp(3), dp(6), dp(3),
+                          dp(6) + insets.getInsets(WindowInsets.Type.systemBars()).bottom)
+                      insets
+                  }
                   render()
                   return root
               }
@@ -213,6 +252,7 @@ jobs:
 
               override fun onFinishInputView(finishingInput: Boolean) {
                   handler.removeCallbacksAndMessages(null)
+                  stopVoice()
                   super.onFinishInputView(finishingInput)
               }
 
@@ -225,21 +265,23 @@ jobs:
                   val theme = themes[getSharedPreferences("ui", MODE_PRIVATE).getInt("theme", 0)]
                   root.setBackgroundColor(Color.parseColor(theme[0]))
                   val bar = LinearLayout(this)
-                  fun tool(label: String, weight: Float, action: () -> Unit) = bar.addView(TextView(this).apply {
+                  fun tool(label: String, weight: Float, action: () -> Unit) = TextView(this).apply {
                       text = label
                       textSize = 14f
                       gravity = Gravity.CENTER
                       setTextColor(Color.parseColor(theme[3]))
                       setOnClickListener { action() }
-                  }, LinearLayout.LayoutParams(0, dp(42), weight))
+                  }.also { bar.addView(it, LinearLayout.LayoutParams(0, dp(42), weight)) }
                   if (status.isNotEmpty()) tool(status, 1f) {
                       if (job?.isActive == true) job?.cancel()
+                      stopVoice()
                       show("")
                   } else {
                       if (!secret) {
                           tool("✨ Fix", 1f) { fixGrammar("Correct the grammar and spelling. Keep the language.") }
                           tool("💼 Formal", 1.2f) { fixGrammar("Rewrite in a polite professional style.") }
-                          tool("🌍 Swahili", 1.2f) { fixGrammar("Translate into Swahili.") }
+                          tool("🌍 Translate", 1.4f) { fixGrammar("If the text is in Swahili, translate it into English. Otherwise translate it into Swahili.") }
+                          tool("🎤", 0.6f) { voice("en-KE") }.setOnLongClickListener { voice("sw-KE"); true }
                       }
                       if (!secret) tool("📋", 0.6f) { paste() }
                       tool("🎨", 0.6f) {
@@ -295,7 +337,7 @@ jobs:
                       setOnTouchListener { v, e ->
                           when (e.action) {
                               MotionEvent.ACTION_DOWN -> {
-                                  v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                  buzz()
                                   sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
                                   handler.postDelayed(repeat, 400)
                               }
@@ -303,9 +345,9 @@ jobs:
                           }
                           true
                       }
-                  } else setOnClickListener {
-                      it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                      press(k)
+                  } else setOnTouchListener { _, e ->
+                      if (e.action == MotionEvent.ACTION_DOWN) { buzz(); press(k) }
+                      true
                   }
               }
 
@@ -342,10 +384,12 @@ jobs:
               private fun suggestWords() {
                   suggest.removeAllViews()
                   val word = currentInputConnection?.getTextBeforeCursor(30, 0)?.toString().orEmpty()
-                      .takeLastWhile { it.isLetter() }
+                      .takeLastWhile { it.isLetter() || it == '\''}
                   if (secret || word.isEmpty()) return
                   val theme = themes[getSharedPreferences("ui", MODE_PRIVATE).getInt("theme", 0)]
-                  val found = words.filter { it.length > word.length && it.startsWith(word.lowercase()) }.take(3)
+                  val start = word.lowercase()
+                  fun matches(list: List<String>) = list.asSequence().filter { it.length > start.length && it.startsWith(start) }
+                  val found = (matches(words).take(1) + matches(dictionary)).distinct().take(3).toList()
                   for (item in found) {
                       val value = if (word.first().isUpperCase()) item.replaceFirstChar { it.uppercase() } else item
                       suggest.addView(TextView(this).apply {
@@ -372,6 +416,61 @@ jobs:
                   val text = clipboard.primaryClip?.getItemAt(0)?.text
                   if (text.isNullOrEmpty()) show("No copied text to paste")
                   else currentInputConnection?.commitText(text, 1)
+              }
+
+              private var recognizer: SpeechRecognizer? = null
+              private var dictionary = emptyList<String>()
+
+              override fun onCreate() {
+                  super.onCreate()
+                  thread {
+                      dictionary = runCatching {
+                          assets.open("en.txt").bufferedReader().readLines()
+                              .map { it.substringBefore(' ') }.filter { w -> w.all { it.isLetter() || it == '\'' } }
+                      }.getOrDefault(emptyList())
+                  }
+              }
+
+              private fun buzz() {
+                  getSystemService(Vibrator::class.java)
+                      .vibrate(VibrationEffect.createOneShot(25, VibrationEffect.DEFAULT_AMPLITUDE))
+              }
+
+              private fun stopVoice() {
+                  recognizer?.destroy()
+                  recognizer = null
+              }
+
+              private fun voice(language: String) {
+                  if (secret) return
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      startActivity(Intent(this, MainActivity::class.java)
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("mic", true))
+                      return
+                  }
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) return show("Voice typing is not available")
+                  stopVoice()
+                  recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                      setRecognitionListener(object : RecognitionListener {
+                          override fun onResults(results: Bundle) {
+                              val text = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                              if (text != null) currentInputConnection?.commitText("$text ", 1)
+                              show("")
+                          }
+                          override fun onError(error: Int) = show("Voice error $error. Tap to close")
+                          override fun onReadyForSpeech(params: Bundle?) {}
+                          override fun onBeginningOfSpeech() {}
+                          override fun onRmsChanged(rmsdB: Float) {}
+                          override fun onBufferReceived(buffer: ByteArray?) {}
+                          override fun onEndOfSpeech() {}
+                          override fun onPartialResults(partialResults: Bundle?) {}
+                          override fun onEvent(eventType: Int, params: Bundle?) {}
+                      })
+                      startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                          .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                          .putExtra(RecognizerIntent.EXTRA_LANGUAGE, language))
+                  }
+                  show("🎤 Listening… (tap to stop)")
               }
 
               private fun show(message: String) { status = message; render() }
@@ -412,6 +511,7 @@ jobs:
 
               override fun onDestroy() {
                   scope.cancel()
+                  stopVoice()
                   super.onDestroy()
               }
 
@@ -446,6 +546,7 @@ jobs:
           class MainActivity : Activity() {
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
+                  if (intent.getBooleanExtra("mic", false)) requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 1)
                   val layout = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
                       setPadding(48, 96, 48, 48)
@@ -472,8 +573,8 @@ jobs:
                       (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).showInputMethodPicker()
                   }
                   val token = (application as CleverApp).debugToken
-                  if (token.isEmpty()) label("AI is not set up: google-services.json is missing.", 14f)
-                  else button("3. Copy App Check debug token") {
+                  if (com.google.firebase.FirebaseApp.getApps(this).isEmpty()) label("AI is not set up: google-services.json is missing.", 14f)
+                  else if (token.isNotEmpty()) button("3. Copy App Check debug token") {
                       (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
                           .setPrimaryClip(ClipData.newPlainText("token", token))
                   }
@@ -486,8 +587,9 @@ jobs:
                       hint = "Test your keyboard here"
                       setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
                   })
-                  label("Privacy: text goes to Google AI only when you tap Fix grammar.", 14f)
+                  label("Privacy: text goes to Google AI only when you tap an AI button. Voice typing uses your phone speech service. English words: FrequencyWords (CC BY-SA 4.0).", 14f)
                   setContentView(ScrollView(this).apply {
+                      fitsSystemWindows = true
                       setBackgroundColor(Color.parseColor("#0D0F1A")); addView(layout)
                   })
               }
@@ -521,6 +623,19 @@ jobs:
               <subtype android:imeSubtypeMode="keyboard" android:imeSubtypeLocale="en_US" />
           </input-method>
           END_OF_FILE
+          mkdir -p 'app/src/release/java/com/brighton/clevertype/ai'
+          cat > 'app/src/release/java/com/brighton/clevertype/ai/AppCheckSetup.kt' <<'END_OF_FILE'
+          package com.brighton.clevertype.ai
+
+          import android.app.Application
+          import com.google.firebase.appcheck.FirebaseAppCheck
+          import com.google.firebase.appcheck.playintegrity.PlayIntegrityAppCheckProviderFactory
+
+          fun installAppCheck(app: Application): String {
+              FirebaseAppCheck.getInstance().installAppCheckProviderFactory(PlayIntegrityAppCheckProviderFactory.getInstance())
+              return ""
+          }
+          END_OF_FILE
           mkdir -p '.'
           cat > 'build.gradle.kts' <<'END_OF_FILE'
           plugins {
@@ -542,6 +657,10 @@ jobs:
           include(":app")
           END_OF_FILE
       - run: if [ -f google-services.json ]; then cp google-services.json app/; fi
+      - name: Get English word list
+        run: |
+          mkdir -p app/src/main/assets
+          curl -fsSL https://raw.githubusercontent.com/hermitdave/FrequencyWords/master/content/2018/en/en_50k.txt -o app/src/main/assets/en.txt
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
